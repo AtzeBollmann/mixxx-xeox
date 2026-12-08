@@ -1,0 +1,329 @@
+--- a/res/mixxx.qrc
++++ b/res/mixxx.qrc
+@@ -32,6 +32,7 @@
+       <!-- logo and icons for 'About' dialog -->
+         <file>images/mixxx_logo.svg</file>
+         <file>images/icons/scalable/apps/mixxx.svg</file>
++        <file>images/mixxx-xeox.png</file>
+         <file>images/heart_icon_light.svg</file>
+         <file>images/heart_icon_dark.svg</file>
+         <file>images/heart_icon_rainbow.svg</file>
+--- a/res/skins/LateNight/toolbar.xml
++++ b/res/skins/LateNight/toolbar.xml
+@@ -281,6 +281,8 @@
+         <SetVariable name="ConfigKeyDisp">[Shoutcast],status</SetVariable>
+       </Template>
+ 
++      <Template src="skins:LateNight/controls/button_xeox_deck_display.xml"/>
++
+       <WidgetGroup>
+         <ObjectName>ToolbarSeparator</ObjectName>
+         <Size>12f,9min</Size>
+--- a/src/mixxxmainwindow.cpp
++++ b/src/mixxxmainwindow.cpp
+@@ -548,7 +548,7 @@
+                     ->getValueString(ConfigKey("[MainWindow]", "state"))
+                     .toUtf8()));
+ 
+-    setWindowIcon(QIcon(MIXXX_ICON_PATH));
++    setWindowIcon(QIcon(":/images/mixxx-xeox.png"));
+     slotUpdateWindowTitle(TrackPointer());
+ }
+ 
+--- a/src/skin/legacy/legacyskinparser.cpp
++++ b/src/skin/legacy/legacyskinparser.cpp
+@@ -1,6 +1,8 @@
+ #include "skin/legacy/legacyskinparser.h"
+ 
+ #include <QDir>
++#include <QEvent>
++#include <QMouseEvent>
+ #include <QGridLayout>
+ #include <QLabel>
+ #include <QSplitter>
+@@ -93,6 +95,59 @@
+ 
+ static bool sDebug = false;
+ 
++namespace {
++
++constexpr const char* kXeoxActiveDeckProperty = "xeoxActiveDeck";
++
++class XeoxActiveDeckEventFilter final : public QObject {
++  public:
++    explicit XeoxActiveDeckEventFilter(QObject* parent)
++            : QObject(parent) {
++    }
++
++    bool eventFilter(QObject* watched, QEvent* event) override {
++        if (event->type() != QEvent::MouseButtonPress) {
++            return false;
++        }
++
++        const auto* mouseEvent = static_cast<QMouseEvent*>(event);
++        if (mouseEvent->button() != Qt::LeftButton) {
++            return false;
++        }
++
++        bool validDeck = false;
++        const int deck = watched->property(kXeoxActiveDeckProperty).toInt(&validDeck);
++        if (validDeck && deck >= 1 && deck <= 4) {
++            ControlObject::set(ConfigKey("[XEOX]", "active_deck"), deck);
++        }
++
++        // Do not consume the event. The skin widget must work normally.
++        return false;
++    }
++};
++
++void registerXeoxActiveDeckWidget(QWidget* widget, const QString& group) {
++    int deck = 0;
++    if (!PlayerManager::isDeckGroup(group, &deck)) {
++        return;
++    }
++
++    const QVariant existing = widget->property(kXeoxActiveDeckProperty);
++    if (existing.isValid()) {
++        if (existing.toInt() != deck) {
++            // Conflicting deck assignments make this widget ambiguous.
++            widget->setProperty(kXeoxActiveDeckProperty, 0);
++        }
++        return;
++    }
++
++    widget->setProperty(kXeoxActiveDeckProperty, deck);
++    auto* filter = new XeoxActiveDeckEventFilter(widget);
++    widget->installEventFilter(filter);
++}
++
++} // namespace
++
+ ControlObject* LegacySkinParser::controlFromConfigKey(
+         const ConfigKey& key, bool bPersist, bool* pCreated) {
+     if (!key.isValid()) {
+@@ -341,6 +396,13 @@
+         return nullptr;
+     }
+ 
++    // Create the XEOX active-deck control once for the lifetime of the main window.
++    const ConfigKey activeDeckKey("[XEOX]", "active_deck");
++    if (m_pSkinCreatedControls && !ControlObject::exists(activeDeckKey)) {
++        auto* pActiveDeck = new ControlObject(activeDeckKey);
++        m_pSkinCreatedControls->insert(pActiveDeck);
++    }
++
+     SkinManifest manifest = getSkinManifest(skinDocument);
+ 
+     // Apply SkinManifest attributes by looping through the proto.
+@@ -2249,6 +2311,9 @@
+ 
+ void LegacySkinParser::setupBaseWidget(const QDomNode& node,
+                                        WBaseWidget* pBaseWidget) {
++    registerXeoxActiveDeckWidget(
++            pBaseWidget->toQWidget(), lookupNodeGroup(node.toElement()));
++
+     // Tooltip
+     QString toolTip;
+     QString toolTipId;
+@@ -2313,6 +2378,9 @@
+             continue;
+         }
+ 
++        registerXeoxActiveDeckWidget(
++                pWidget->toQWidget(), control->getKey().group);
++
+         ValueTransformer* pTransformer = nullptr;
+         QDomElement transform = m_pContext->selectElement(con, "Transform");
+         if (!transform.isNull()) {
+--- a/src/library/browse/browsetablemodel.cpp
++++ b/src/library/browse/browsetablemodel.cpp
+@@ -15,6 +15,7 @@
+ #include "moc_browsetablemodel.cpp"
+ #include "recording/recordingmanager.h"
+ #include "track/track.h"
++#include "track/trackref.h"
+ #include "util/clipboard.h"
+ #include "widget/wlibrarytableview.h"
+ 
+@@ -372,8 +373,44 @@
+     // (singleton)
+     if (caller_object == this) {
+         //qDebug() << "BrowseTableModel::slotInsert";
+-        for (int i = 0; i < rows.size(); ++i) {
+-            appendRow(rows.at(i));
++        for (const auto& row : rows) {
++            if (row.size() > COLUMN_NATIVELOCATION &&
++                    row.at(COLUMN_NATIVELOCATION)) {
++                const QString location =
++                        row.at(COLUMN_NATIVELOCATION)->data(Qt::UserRole).toString();
++
++                if (!location.isEmpty()) {
++                    const TrackPointer pTrack =
++                            m_pTrackCollectionManager->getTrackByRef(
++                                    TrackRef::fromFilePath(location));
++
++                    if (pTrack) {
++                        auto* durationItem = row.at(COLUMN_DURATION);
++                        if (durationItem) {
++                            durationItem->setText(pTrack->getDurationText(
++                                    mixxx::Duration::Precision::SECONDS));
++                            durationItem->setToolTip(durationItem->text());
++                            durationItem->setData(pTrack->getDuration(), Qt::UserRole);
++                        }
++
++                        auto* bpmItem = row.at(COLUMN_BPM);
++                        if (bpmItem) {
++                            bpmItem->setText(pTrack->getBpmText());
++                            bpmItem->setToolTip(bpmItem->text());
++                            bpmItem->setData(pTrack->getBpm(), Qt::UserRole);
++                        }
++
++                        auto* keyItem = row.at(COLUMN_KEY);
++                        if (keyItem) {
++                            keyItem->setText(pTrack->getKeyText());
++                            keyItem->setToolTip(keyItem->text());
++                            keyItem->setData(keyItem->text(), Qt::UserRole);
++                        }
++                    }
++                }
++            }
++
++            appendRow(row);
+         }
+         emit restoreModelState();
+     }
+--- a/src/library/scanner/libraryscannerdlg.cpp
++++ b/src/library/scanner/libraryscannerdlg.cpp
+@@ -9,9 +9,11 @@
+ #include "moc_libraryscannerdlg.cpp"
+ 
+ LibraryScannerDlg::LibraryScannerDlg(QWidget* parent, Qt::WindowFlags f)
+-        : QWidget(parent, f),
++        : QDialog(parent, f),
+           m_bCancelled(false) {
+     setWindowIcon(QIcon(MIXXX_ICON_PATH));
++    setAutoFillBackground(true);
++    setPalette(QApplication::palette());
+ 
+     QVBoxLayout* pLayout = new QVBoxLayout(this);
+ 
+@@ -34,6 +36,7 @@
+     connect(this, &LibraryScannerDlg::progress, pCurrent, &QLabel::setText);
+     pLayout->addWidget(pCurrent);
+     setLayout(pLayout);
++    adjustSize();
+ }
+ 
+ LibraryScannerDlg::~LibraryScannerDlg() {
+@@ -41,7 +44,7 @@
+ 
+ void LibraryScannerDlg::slotUpdate(const QString& path) {
+     //qDebug() << "LibraryScannerDlg slotUpdate" << m_timer.elapsed().formatMillisWithUnit() << path;
+-    if (!m_bCancelled && m_timer.elapsed() > mixxx::Duration::fromSeconds(2)) {
++    if (!m_bCancelled && m_timer.elapsed() >= mixxx::Duration::fromMillis(0)) {
+        setVisible(true);
+     }
+ 
+@@ -53,7 +56,7 @@
+ 
+ void LibraryScannerDlg::slotUpdateCover(const QString& path) {
+     //qDebug() << "LibraryScannerDlg slotUpdate" << m_timer.elapsed() << path;
+-    if (!m_bCancelled && m_timer.elapsed() > mixxx::Duration::fromSeconds(2)) {
++    if (!m_bCancelled && m_timer.elapsed() >= mixxx::Duration::fromMillis(0)) {
+        setVisible(true);
+     }
+ 
+--- a/src/library/scanner/libraryscannerdlg.h
++++ b/src/library/scanner/libraryscannerdlg.h
+@@ -1,12 +1,12 @@
+ #pragma once
+ 
+-#include <QWidget>
++#include <QDialog>
+ 
+ #include "util/performancetimer.h"
+ 
+ class QString;
+ 
+-class LibraryScannerDlg : public QWidget {
++class LibraryScannerDlg : public QDialog {
+     Q_OBJECT
+   public:
+     LibraryScannerDlg(QWidget* parent = NULL, Qt::WindowFlags f = Qt::Dialog);
+--- a/src/sources/soundsourceffmpeg.cpp
++++ b/src/sources/soundsourceffmpeg.cpp
+@@ -947,6 +947,9 @@
+     // placed BEFORE the position where reading continues.
+     // At the beginning of the stream, this is a negative position.
+     auto seekIndex = startIndex - m_seekPrerollFrameCount;
++    if (seekIndex < 0) {
++        seekIndex = 0;
++    }
+ 
+     // Seek to codec frame boundaries if the frame size is fixed and known
+     if (m_pavStream->codecpar->frame_size > 0) {
+--- /dev/null
++++ b/res/skins/LateNight/controls/button_xeox_deck_display.xml
+@@ -0,0 +1,62 @@
++<!--
++Description:
++  A button that has click or display controls.
++Variables:
++  ObjectName        : object name
++  ToolTipID         : standard Tooltip from mixxx db
++    see: https://github.com/mixxxdj/mixxx/blob/main/src/skin/legacy/tooltips.cpp
++  Size              : button size
++  state_X_text      : label text for state X
++  state_X_pressed   : background graphic for pressed state X
++  state_X_unpressed : background graphic for unpressed state X
++  Align             : alignment of text
++  ConfigKey         : left-click control
++-->
++<Template>
++  <PushButton>
++    <TooltipId>broadcast_enabled</TooltipId>
++    <ObjectName>XeoxActiveDeck</ObjectName>
++    <Size>72f,20f</Size>
++    <NumberStates>5</NumberStates>
++    <RightClickIsPushButton>true</RightClickIsPushButton>
++    <State>
++      <Number>0</Number>
++      <Text>DECK --</Text>
++      <Alignment>center</Alignment>
++      <Unpressed scalemode="STRETCH">skins:LateNight/classic/buttons/btn___.svg</Unpressed>
++      <Pressed scalemode="STRETCH">skins:LateNight/classic/buttons/btn___active.svg</Pressed>
++    </State>
++    <State>
++      <Number>1</Number>
++      <Text>DECK 1</Text>
++      <Alignment>center</Alignment>
++      <Unpressed scalemode="STRETCH">skins:LateNight/classic/buttons/btn___active.svg</Unpressed>
++      <Pressed scalemode="STRETCH">skins:LateNight/classic/buttons/btn___active.svg</Pressed>
++    </State>
++    <State>
++      <Number>2</Number>
++      <Text>DECK 2</Text>
++      <Alignment>center</Alignment>
++      <Unpressed scalemode="STRETCH">skins:LateNight/classic/buttons/btn___active.svg</Unpressed>
++      <Pressed scalemode="STRETCH">skins:LateNight/classic/buttons/btn___active.svg</Pressed>
++    </State>
++    <State>
++      <Number>3</Number>
++      <Text>DECK 3</Text>
++      <Alignment>center</Alignment>
++      <Unpressed scalemode="STRETCH">skins:LateNight/classic/buttons/btn___active.svg</Unpressed>
++      <Pressed scalemode="STRETCH">skins:LateNight/classic/buttons/btn___active.svg</Pressed>
++    </State>
++    <State>
++      <Number>4</Number>
++      <Text>DECK 4</Text>
++      <Alignment>center</Alignment>
++      <Unpressed scalemode="STRETCH">skins:LateNight/classic/buttons/btn___active.svg</Unpressed>
++      <Pressed scalemode="STRETCH">skins:LateNight/classic/buttons/btn___active.svg</Pressed>
++    </State>
++    <Connection>
++      <ConfigKey>[XEOX],active_deck</ConfigKey>
++      <ConnectValueFromWidget>false</ConnectValueFromWidget>
++    </Connection>
++  </PushButton>
++</Template>
