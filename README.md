@@ -3,6 +3,27 @@
 XEOX is a Linux-oriented Mixxx 2.5.0 variant with an Xbox-compatible
 gamepad-to-MIDI bridge and additional Mixxx fixes.
 
+## IMPORTANT – FIRST START: MIDI BRIDGE REQUIRED!
+
+**You MUST start the XEOX MIDI bridge BEFORE starting Mixxx!**
+
+The bridge creates the virtual MIDI device **"XEOX Buttons"**.
+Mixxx can only detect the XEOX controller after this virtual MIDI port exists.
+
+**Always use the included launcher:**
+
+`tools/mixxx-xeox.sh`
+
+The launcher:
+1. Starts the XEOX MIDI bridge.
+2. Waits until the virtual MIDI port is ready.
+3. Starts Mixxx.
+
+**Do NOT start Mixxx directly before starting the bridge!**
+Otherwise, "XEOX Buttons" will not appear in Mixxx controller settings.
+
+Keep the bridge running while using Mixxx.
+
 ## Included changes
 
 - XEOX deck display in the LateNight skin
